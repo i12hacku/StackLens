@@ -43,7 +43,7 @@ function buildReport() {
     hostname: 'demo.example.com',
     title: 'Demo – Pricing',
     scannedAt: new Date().toISOString(),
-    extensionVersion: '0.1.0-dev',
+    extensionVersion: '0.2.0-dev',
     technologies,
     server: { statusCode: 200, ip: '104.16.0.1', protocol: page.perf?.protocol, headersSource: 'mock', headers: fakeHeaders },
     performance: page.perf,

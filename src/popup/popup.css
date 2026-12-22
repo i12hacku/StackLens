@@ -26,7 +26,9 @@ body {
   white-space: nowrap;
 }
 .summary { margin: 5px 0 0; color: var(--ink-soft); }
-.summary .link-btn { display: block; margin-top: 3px; font-size: 12px; }
+.summary #summary { display: block; }
+.summary .link-btn { margin: 3px 14px 0 0; font-size: 12px; }
+.summary .link-btn[hidden] { display: none; }
 .head-shape { flex: none; }
 
 /* ── Warnings ─────────────────────────────────────── */

@@ -1,10 +1,15 @@
 import { h, download, silhouette, sendMessage } from '../shared/dom.js';
 import { groupByLayer, categoryLabel, toJSON, toMarkdown, reportFilename, formatBytes, formatMs } from '../shared/format.js';
+import { registrableDomain, filterHostnames } from '../shared/subdomains.js';
 
 const params = new URLSearchParams(location.search);
 const main = document.getElementById('main');
 const dateFmt = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' });
 const longFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'long', timeStyle: 'short' });
+const SUBDOMAIN_RENDER_LIMIT = 1000;
+
+// Subdomain lookup for the report on screen. Exports read `subdomains.result`.
+const subdomains = { result: null };
 
 init();
 
@@ -66,8 +71,8 @@ function renderReport(r) {
       h(
         'div',
         { class: 'hero-actions' },
-        h('button', { class: 'btn', onclick: () => download(reportFilename(r, 'json'), toJSON(r), 'application/json') }, 'Save as JSON'),
-        h('button', { class: 'btn', onclick: () => download(reportFilename(r, 'md'), toMarkdown(r), 'text/markdown') }, 'Save as Markdown'),
+        h('button', { class: 'btn', onclick: () => download(reportFilename(r, 'json'), toJSON(r, { subdomains: subdomains.result }), 'application/json') }, 'Save as JSON'),
+        h('button', { class: 'btn', onclick: () => download(reportFilename(r, 'md'), toMarkdown(r, { subdomains: subdomains.result }), 'text/markdown') }, 'Save as Markdown'),
         h('button', { class: 'btn primary', onclick: () => window.print() }, 'Print or save PDF'),
       ),
     ),
@@ -136,7 +141,121 @@ function renderReport(r) {
       : h('p', {}, 'Headers weren’t captured for this page. Reload it and scan again.'),
   );
 
-  main.replaceChildren(...[hero, warningBlock, strata, facts, domains, raw].filter(Boolean));
+  main.replaceChildren(...[hero, warningBlock, strata, facts, domains, subdomainSection(r), raw].filter(Boolean));
+  if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+}
+
+// ---------- Subdomains (opt-in crt.sh lookup) ----------
+function subdomainSection(r) {
+  const domain = registrableDomain(r.hostname);
+  const body = h('div', { class: 'sub-body', 'aria-live': 'polite' });
+  const section = h('section', { class: 'subdomains', id: 'subdomains', 'aria-labelledby': 'h-subdomains' }, h('h2', { class: 'display', id: 'h-subdomains' }, 'Subdomains'), body);
+  subdomains.result = null;
+
+  if (!domain) {
+    body.append(h('p', { class: 'sub-note' }, 'Subdomain lookup isn’t available for this address.'));
+    return section;
+  }
+
+  const notice = () => h('p', { class: 'sub-note' }, `Searches public certificate transparency logs for ${domain}. This sends the domain name to crt.sh.`);
+
+  const showIdle = () => {
+    body.replaceChildren(notice(), h('div', { class: 'sub-actions' }, h('button', { class: 'btn primary', onclick: () => run(false) }, 'Find subdomains')));
+  };
+
+  const showError = (message) => {
+    body.replaceChildren(
+      notice(),
+      h('p', { class: 'sub-error', role: 'alert' }, message),
+      h('div', { class: 'sub-actions' }, h('button', { class: 'btn', onclick: () => run(true) }, 'Try again')),
+    );
+  };
+
+  let touched = false; // the user started a lookup, so a late cache read mustn't replace it
+  const run = async (refresh) => {
+    touched = true;
+    body.replaceChildren(notice(), h('div', { class: 'sub-actions' }, h('button', { class: 'btn primary', disabled: true }, 'Searching certificate logs…')));
+    try {
+      const result = await sendMessage({ type: 'findSubdomains', hostname: r.hostname, refresh });
+      if (!section.isConnected) return;
+      subdomains.result = stripLookupFlags(result);
+      showResults(subdomains.result);
+    } catch (err) {
+      if (section.isConnected) showError(err.message);
+    }
+  };
+
+  const showResults = (result) => {
+    const list = h('ul', { class: 'sub-list' });
+    const shown = h('span', { class: 'sub-shown' });
+    const copyBtn = h('button', { class: 'btn' }, 'Copy list');
+    const filter = h('input', { type: 'search', class: 'sub-filter', placeholder: 'Filter subdomains', 'aria-label': 'Filter subdomains', autocomplete: 'off' });
+    let current = result.names;
+
+    const render = () => {
+      current = filterHostnames(result.names, filter.value);
+      const visible = current.slice(0, SUBDOMAIN_RENDER_LIMIT);
+      list.replaceChildren(...visible.map((n) => h('li', {}, n)));
+      if (!current.length) list.replaceChildren(h('li', { class: 'sub-empty' }, result.names.length ? 'No subdomains match that filter.' : 'No certificates list any subdomains.'));
+      const total = result.names.length;
+      shown.textContent =
+        current.length === total && visible.length === total
+          ? ''
+          : visible.length < current.length
+            ? `Showing the first ${visible.length} of ${current.length} matches. Copy or save to get them all.`
+            : `Showing ${current.length} of ${total}.`;
+    };
+    filter.addEventListener('input', render);
+
+    copyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(current.join('\n'));
+        copyBtn.textContent = 'Copied';
+      } catch {
+        copyBtn.textContent = 'Couldn’t copy';
+      }
+      setTimeout(() => (copyBtn.textContent = 'Copy list'), 1500);
+    });
+
+    body.replaceChildren(
+      h(
+        'p',
+        { class: 'sub-meta' },
+        h('span', { class: 'sub-count display' }, result.names.length),
+        ` ${result.names.length === 1 ? 'name' : 'names'} under ${result.domain}, from certificate logs via crt.sh, checked ${longFmt.format(new Date(result.fetchedAt))}. `,
+        h('button', { class: 'link-btn', onclick: () => run(true) }, 'Check again'),
+      ),
+      result.names.length
+        ? h(
+            'div',
+            { class: 'sub-toolbar' },
+            filter,
+            copyBtn,
+            h('button', { class: 'btn', onclick: () => download(`stacklens-subdomains-${result.domain}.txt`, `${current.join('\n')}\n`, 'text/plain') }, 'Save as text'),
+          )
+        : null,
+      shown,
+      list,
+      h('p', { class: 'sub-note' }, 'Names come from issued certificates. Some may no longer exist; StackLens doesn’t contact them.'),
+    );
+    render();
+  };
+
+  showIdle();
+  // Show an earlier lookup if one is saved. Reading the cache sends nothing to crt.sh.
+  sendMessage({ type: 'getSubdomains', hostname: r.hostname })
+    .then((cached) => {
+      if (cached && section.isConnected && !touched) {
+        subdomains.result = stripLookupFlags(cached);
+        showResults(subdomains.result);
+      }
+    })
+    .catch(() => {});
+  return section;
+}
+
+function stripLookupFlags({ cached, ...rest }) {
+  return rest;
 }
 
 function layerSection(l) {

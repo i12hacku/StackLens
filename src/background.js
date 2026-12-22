@@ -2,13 +2,18 @@
 import { collectPageData } from './collector.js';
 import { detect, getCollectorSpec } from './detector.js';
 import { securityChecks } from './shared/format.js';
+import { CRTSH_SOURCE, crtShUrl, parseCrtSh, crtShErrorMessage, isFresh, registrableDomain } from './shared/subdomains.js';
 
 const SCANNABLE = /^https?:\/\//i;
 const HISTORY_KEY = 'history';
 const HISTORY_LIMIT = 50;
 const AUTO_SCAN_DELAY_MS = 1200;
 
+const SUBDOMAIN_KEY = (domain) => `subdomains:${domain}`;
+const CRTSH_TIMEOUT_MS = 30000;
+
 const inflight = new Map(); // tabId -> Promise<report>
+const subdomainLookups = new Map(); // domain -> Promise<result>
 const autoScanTimers = new Map();
 
 // ---------- Response headers (main document only) ----------
@@ -79,8 +84,15 @@ async function handleMessage(msg) {
     case 'getHistory':
       return (await chrome.storage.local.get(HISTORY_KEY))[HISTORY_KEY] || [];
     case 'clearHistory':
-      await chrome.storage.local.remove(HISTORY_KEY);
+      // Saved subdomain lookups go with the history.
+      await chrome.storage.local.remove([HISTORY_KEY, ...Object.keys(await chrome.storage.local.get(null)).filter((k) => k.startsWith('subdomains:'))]);
       return [];
+    case 'getSubdomains':
+      // Cache only: never contacts crt.sh.
+      return getCachedSubdomains(msg.hostname);
+    case 'findSubdomains':
+      // User-triggered: sends the registrable domain to crt.sh.
+      return findSubdomains(msg.hostname, { refresh: Boolean(msg.refresh) });
     default:
       throw new Error(`Unknown message type: ${msg?.type}`);
   }
@@ -195,4 +207,68 @@ async function addToHistory(report) {
   // One entry per URL: newest wins.
   const next = [report, ...history.filter((r) => r.url !== report.url)].slice(0, HISTORY_LIMIT);
   await chrome.storage.local.set({ [HISTORY_KEY]: next });
+}
+
+// ---------- Passive subdomain lookup (certificate transparency via crt.sh) ----------
+function domainFor(hostname) {
+  const domain = registrableDomain(hostname);
+  if (!domain) throw new Error(`Subdomains can’t be looked up for “${hostname}”.`);
+  return domain;
+}
+
+async function getCachedSubdomains(hostname) {
+  const domain = domainFor(hostname);
+  const key = SUBDOMAIN_KEY(domain);
+  return (await chrome.storage.local.get(key))[key] || null;
+}
+
+async function findSubdomains(hostname, { refresh = false } = {}) {
+  const domain = domainFor(hostname);
+  if (!refresh) {
+    const cached = await getCachedSubdomains(hostname);
+    if (isFresh(cached)) return { ...cached, cached: true };
+  }
+  if (subdomainLookups.has(domain)) return subdomainLookups.get(domain);
+  const p = queryCrtSh(domain).finally(() => subdomainLookups.delete(domain));
+  subdomainLookups.set(domain, p);
+  return p;
+}
+
+async function queryCrtSh(domain) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CRTSH_TIMEOUT_MS);
+  let res;
+  let rows;
+  try {
+    res = await fetch(crtShUrl(domain), {
+      credentials: 'omit',
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(crtShErrorMessage({ status: res.status }));
+    try {
+      rows = await res.json();
+    } catch (err) {
+      if (err.name === 'AbortError') throw err;
+      throw new Error(crtShErrorMessage({ badBody: true }));
+    }
+  } catch (err) {
+    if (err.name === 'AbortError') throw new Error(crtShErrorMessage({ timedOut: true }));
+    if (err instanceof TypeError) throw new Error(crtShErrorMessage({ offline: true }));
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  let names;
+  try {
+    names = parseCrtSh(rows, domain);
+  } catch {
+    throw new Error(crtShErrorMessage({ badBody: true }));
+  }
+  const result = { domain, names, fetchedAt: new Date().toISOString(), source: CRTSH_SOURCE, certificates: rows.length };
+  await chrome.storage.local.set({ [SUBDOMAIN_KEY(domain)]: result });
+  return result;
 }

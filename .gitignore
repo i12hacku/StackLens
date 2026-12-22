@@ -1,3 +1,6 @@
 node_modules/
 *.zip
 .DS_Store
+
+# Local editor/assistant settings
+.claude/

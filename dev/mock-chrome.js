@@ -3,7 +3,7 @@
 import { collectPageData } from '../src/collector.js';
 import { detect, getCollectorSpec } from '../src/detector.js';
 import { securityChecks } from '../src/shared/format.js';
-import { parseCrtSh, registrableDomain } from '../src/shared/subdomains.js';
+import { SOURCES, parseSource, mergeSourceResults, sourceErrorMessage, registrableDomain } from '../src/shared/subdomains.js';
 
 // ---- Fake "website" signals on this page ----
 window.jQuery = { fn: { jquery: '3.4.1' } };
@@ -52,32 +52,52 @@ function buildReport() {
   };
 }
 
-// Fake crt.sh rows, run through the real parser. Add ?subdomains=error|ratelimit|empty|many
-// to the preview URL to see the other states.
-function fakeCrtSh(domain) {
-  const mode = new URLSearchParams(location.search).get('subdomains');
-  if (mode === 'error') throw new Error('crt.sh is down or overloaded right now (HTTP 503). Try again later.');
-  if (mode === 'ratelimit') throw new Error('crt.sh is rate limiting requests. Wait a minute and try again.');
-  if (mode === 'empty') return [];
-  const labels = ['www', 'api', 'app', 'docs', 'status', 'mail', 'cdn', 'staging', 'dev.api', 'auth', 'blog', 'shop', 'admin', 'grafana.internal', 'vpn', 'beta'];
-  const rows = [
-    { common_name: domain, name_value: `${domain}\nwww.${domain}` },
-    { common_name: `*.${domain}`, name_value: `*.${domain}\nAPI.${domain}\nsecurity@${domain}` },
-    ...labels.map((l) => ({ common_name: `${l}.${domain}`, name_value: `${l}.${domain}` })),
-    { common_name: `${domain}.attacker.test`, name_value: `${domain}.attacker.test` },
-  ];
-  if (mode === 'many') for (let i = 0; i < 1500; i++) rows.push({ common_name: `host-${i}.${domain}`, name_value: `host-${i}.${domain}` });
-  return rows;
+// Fake answers from each subdomain source, run through the real parsers. Add
+// ?subdomains=partial|error|empty|many|manual to the preview URL to see the other states
+// (manual = auto lookup switched off).
+const subMode = new URLSearchParams(location.search).get('subdomains');
+function fakeSourceBody(id, d) {
+  const many = subMode === 'many' ? Array.from({ length: 1500 }, (_, i) => `host-${i}.${d}`) : [];
+  if (subMode === 'empty') return { crtsh: [], certspotter: [], hackertarget: 'No records found', wayback: '', urlscan: { results: [] }, rapiddns: '<table></table>' }[id];
+  switch (id) {
+    case 'crtsh':
+      return [
+        { common_name: d, name_value: `${d}\nwww.${d}` },
+        { common_name: `*.${d}`, name_value: `*.${d}\nAPI.${d}\nsecurity@${d}` },
+        ...['app', 'docs', 'status', 'auth', ...many.map((h) => h.split('.')[0])].map((l) => ({ common_name: `${l}.${d}`, name_value: `${l}.${d}` })),
+        { common_name: `${d}.attacker.test`, name_value: `${d}.attacker.test` },
+      ];
+    case 'certspotter':
+      return [{ dns_names: [d, `www.${d}`, `shop.${d}`, `auth.${d}`] }];
+    case 'hackertarget':
+      return [`mail.${d},10.0.0.1`, `vpn.${d},10.0.0.2`, `www.${d},10.0.0.3`].join('\n');
+    case 'wayback':
+      return [`http://blog.${d}/`, `https://Blog.${d}/2019/post`, `http://beta.${d}:8080/`, `http://old-shop.${d}/cart`].join('\n');
+    case 'urlscan':
+      return { results: [{ page: { domain: `cdn.${d}` }, task: { domain: d } }, { page: { domain: `staging.${d}` } }] };
+    case 'rapiddns':
+      return `<table><tr><td>dev.api.${d}</td><td>grafana.internal.${d}</td><td>admin.${d}</td></tr></table>`;
+  }
 }
 
 const subdomainCache = new Map();
+const settings = { autoSubdomains: subMode !== 'manual' };
 async function mockSubdomains(msg) {
   const domain = registrableDomain(msg.hostname);
   if (!domain) throw new Error(`Subdomains can’t be looked up for “${msg.hostname}”.`);
   if (msg.type === 'getSubdomains') return subdomainCache.get(domain) || null;
-  await new Promise((r) => setTimeout(r, 900));
-  const rows = fakeCrtSh(domain);
-  const result = { domain, names: parseCrtSh(rows, domain), fetchedAt: new Date().toISOString(), source: 'crt.sh', certificates: rows.length };
+  if (!msg.refresh && subdomainCache.has(domain)) return { ...subdomainCache.get(domain), cached: true };
+  await new Promise((r) => setTimeout(r, 1200));
+  const failures = {
+    error: { crtsh: { timedOut: true }, certspotter: { status: 429 }, hackertarget: { status: 429 }, wayback: { status: 503 }, urlscan: { status: 401 }, rapiddns: { offline: true } },
+    partial: { hackertarget: 'daily free limit reached', urlscan: { status: 429 }, rapiddns: { status: 403 } },
+  }[subMode] || {};
+  const outcomes = SOURCES.map((x) => {
+    const f = failures[x.id];
+    if (f) return { id: x.id, name: x.name, ok: false, error: typeof f === 'string' ? f : sourceErrorMessage(f) };
+    return { id: x.id, name: x.name, ok: true, names: parseSource(x, fakeSourceBody(x.id, domain), domain) };
+  });
+  const result = mergeSourceResults(domain, outcomes);
   subdomainCache.set(domain, result);
   return result;
 }
@@ -94,6 +114,8 @@ window.chrome = {
       await new Promise((r) => setTimeout(r, 300));
       report ||= buildReport();
       if (msg.type === 'getHistory') return { ok: true, data: [report] };
+      if (msg.type === 'getSettings') return { ok: true, data: { ...settings } };
+      if (msg.type === 'setSettings') return { ok: true, data: Object.assign(settings, msg.settings) };
       if (msg.type === 'getSubdomains' || msg.type === 'findSubdomains') {
         try {
           return { ok: true, data: await mockSubdomains(msg) };

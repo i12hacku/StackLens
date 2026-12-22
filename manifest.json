@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "StackLens – Website Technology Detector",
   "short_name": "StackLens",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Detect the tech stack of any website: frameworks, CMS, analytics, CDN, hosting, JavaScript libraries and more.",
   "minimum_chrome_version": "102",
   "permissions": ["scripting", "storage", "webRequest", "cookies"],

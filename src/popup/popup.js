@@ -4,6 +4,7 @@ import { groupByLayer, categoryLabel, toJSON, toMarkdown, reportFilename } from 
 const $ = (id) => document.getElementById(id);
 let report = null;
 let tabId = null;
+let savedSubdomains = null; // cached crt.sh lookup, only read from storage here
 
 init();
 
@@ -17,13 +18,14 @@ async function init() {
   }
   $('rescan').addEventListener('click', () => load('scan'));
   $('search').addEventListener('input', () => renderLayers());
-  $('open-report').addEventListener('click', () => {
-    chrome.tabs.create({ url: chrome.runtime.getURL(`src/report/report.html?id=${encodeURIComponent(report.id)}`) });
-  });
-  $('export-json').addEventListener('click', () => download(reportFilename(report, 'json'), toJSON(report), 'application/json'));
-  $('export-md').addEventListener('click', () => download(reportFilename(report, 'md'), toMarkdown(report), 'text/markdown'));
+  const openReport = (hash = '') => chrome.tabs.create({ url: chrome.runtime.getURL(`src/report/report.html?id=${encodeURIComponent(report.id)}${hash}`) });
+  $('open-report').addEventListener('click', () => openReport());
+  // The lookup itself is started from the report page, next to its privacy notice.
+  $('find-subdomains').addEventListener('click', () => openReport('#subdomains'));
+  $('export-json').addEventListener('click', () => download(reportFilename(report, 'json'), toJSON(report, { subdomains: savedSubdomains }), 'application/json'));
+  $('export-md').addEventListener('click', () => download(reportFilename(report, 'md'), toMarkdown(report, { subdomains: savedSubdomains }), 'text/markdown'));
   $('copy').addEventListener('click', async (e) => {
-    await navigator.clipboard.writeText(toMarkdown(report));
+    await navigator.clipboard.writeText(toMarkdown(report, { subdomains: savedSubdomains }));
     flash(e.currentTarget, 'Copied');
   });
   load('getResult');
@@ -39,11 +41,15 @@ async function load(type) {
     report = await sendMessage({ type, tabId });
     $('hostname').textContent = report.hostname;
     $('actions').hidden = false;
+    $('find-subdomains').hidden = false;
+    $('find-subdomains').title = 'Open the report to look up subdomains in certificate logs';
+    sendMessage({ type: 'getSubdomains', hostname: report.hostname }).then((s) => (savedSubdomains = s), () => (savedSubdomains = null));
     render();
   } catch (err) {
     report = null;
     $('summary').textContent = 'Can’t scan this page';
     $('actions').hidden = true;
+    $('find-subdomains').hidden = true;
     $('filter-wrap').hidden = true;
     $('warnings').hidden = true;
     $('silhouette').replaceChildren();

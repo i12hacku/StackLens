@@ -12,6 +12,7 @@ A browser extension (Chrome / Edge, Manifest V3) that shows what a website is bu
 - **Toolbar badge** with the number of technologies found on each page.
 - **Full report page** with a performance snapshot (TTFB, load, requests, transfer size, protocol, compression), a security-headers checklist, third-party hosts, raw response headers, and scan history.
 - **Export** as JSON or Markdown, copy to clipboard, or print to PDF.
+- **Subdomain finder (opt-in)**: on the report page, *Find subdomains* lists names under the site's registrable domain (`www.shop.example.co.uk` → `example.co.uk`) from public certificate transparency logs, with a filter, copy and plain-text export. It is passive: StackLens never resolves, probes or visits the names it finds. Results are cached for 24 hours and included in JSON/Markdown exports.
 
 ## How detection works
 
@@ -42,7 +43,7 @@ npm run icons       # regenerate icons/*.png
 node scripts/dev-server.mjs   # UI preview with a mocked chrome API
 ```
 
-With the dev server running, open `http://localhost:5173/dev/popup-preview.html` or `http://localhost:5173/dev/report-preview.html` to work on the UI without reloading the extension. These previews run the real collector and detector against fake signals on the preview page.
+With the dev server running, open `http://localhost:5173/dev/popup-preview.html` or `http://localhost:5173/dev/report-preview.html` to work on the UI without reloading the extension. These previews run the real collector and detector against fake signals on the preview page. The mocked subdomain lookup returns fake crt.sh rows; add `?subdomains=error`, `ratelimit`, `empty` or `many` to the report preview URL to see the other states.
 
 ### Adding a technology
 
@@ -73,7 +74,7 @@ src/
   collector.js         injected into pages; gathers signals (must stay self-contained)
   detector.js          pure matching engine
   signatures.js        technology + category database
-  shared/              report formatting, security checks, DOM helpers, base styles
+  shared/              report formatting, security checks, DOM helpers, subdomain parsing, base styles
   popup/               toolbar popup
   report/              full report + history page
 dev/                   UI previews with a mocked chrome API
@@ -83,11 +84,14 @@ test/                  node:test suite
 
 ## Privacy
 
-Everything runs locally in your browser. StackLens sends no data anywhere. Scan history is kept in `chrome.storage.local` (the last 50 sites) and can be cleared from the report page. Cookie values are never read.
+Detection runs entirely in your browser and sends no data anywhere. Scan history is kept in `chrome.storage.local` (the last 50 sites) and can be cleared from the report page. Cookie values are never read.
+
+The one exception is the **subdomain finder**, and only when you click *Find subdomains* (or *Check again*). It never runs automatically. That click sends the site's registrable domain (for example `example.com`, never the full URL, path or cookies) to [crt.sh](https://crt.sh), a public certificate transparency search run by Sectigo, from the extension's service worker. The report page says so next to the button. The resulting list is stored in `chrome.storage.local` with the time of the lookup, and clearing history removes it too.
 
 ## Roadmap ideas
 
 - Firefox build (`background.scripts` manifest variant)
+- More subdomain sources (other CT log mirrors), still opt-in
 - DNS-based detection (mail provider, nameservers) through a DNS-over-HTTPS lookup
 - Compare two sites side by side
 - Signature updates without publishing a new extension version

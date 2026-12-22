@@ -10,6 +10,8 @@ const SUBDOMAIN_RENDER_LIMIT = 1000;
 
 // Subdomain lookup for the report on screen. Exports read `subdomains.result`.
 const subdomains = { result: null };
+// Updates the subdomain tile in the summary strip: (value, note, tone).
+let showSubdomainStat = () => {};
 
 init();
 
@@ -84,18 +86,36 @@ function renderReport(r) {
     ),
   );
 
+  const score = r.security?.score;
+  const hasScore = score !== null && score !== undefined;
+  const scoreTone = !hasScore ? 'muted' : score >= 80 ? 'good' : score >= 50 ? 'fair' : 'poor';
+  const subTile = statTile('#subdomains', '…', 'Subdomains', 'Checking', 'busy');
+  showSubdomainStat = (value, note, tone = '') => {
+    subTile.querySelector('.stat-val').textContent = value;
+    subTile.querySelector('.stat-note').textContent = note;
+    subTile.dataset.tone = tone;
+  };
+  const stats = h(
+    'div',
+    { class: 'stats' },
+    statTile('#stack', r.technologies.length, r.technologies.length === 1 ? 'Technology' : 'Technologies', used === 4 ? 'In all 4 layers' : `In ${used} of 4 layers`),
+    statTile('#security', hasScore ? `${score}%` : '–', 'Security headers', hasScore ? `${(r.security.checks || []).filter((c) => c.present).length} of ${(r.security.checks || []).filter((c) => c.present !== null).length} in place` : 'Not captured', scoreTone),
+    statTile('#server', formatMs(p.load), 'Fully loaded', s.requests ? `${s.requests} requests` : 'Timing from this visit'),
+    subTile,
+  );
+
   const warningBlock = warnings.length
     ? h('section', { class: 'warnings', role: 'note' }, h('h2', { class: 'display' }, warnings.length === 1 ? 'One thing to fix' : `${warnings.length} things to fix`), h('ul', {}, warnings.map((t) => h('li', {}, t.warning))))
     : null;
 
-  const strata = h('div', { class: 'strata' }, layers.map(layerSection));
+  const strata = h('div', { class: 'strata', id: 'stack' }, layers.map(layerSection));
 
   const facts = h(
     'div',
     { class: 'facts' },
     h(
       'section',
-      {},
+      { id: 'server' },
       h('h2', { class: 'display' }, 'Server and speed'),
       dl([
         ['Status', r.server?.statusCode],
@@ -113,9 +133,16 @@ function renderReport(r) {
     ),
     h(
       'section',
-      {},
+      { id: 'security' },
       h('h2', { class: 'display' }, 'Security headers'),
-      r.security?.score !== null && r.security?.score !== undefined ? h('p', { class: 'score' }, `${r.security.score}% of recommended protections are in place.`) : null,
+      hasScore
+        ? h(
+            'div',
+            { class: 'score', 'data-tone': scoreTone },
+            h('div', { class: 'meter', role: 'meter', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': score, 'aria-label': 'Security headers in place' }, h('span', { style: { width: `${score}%` } })),
+            h('p', {}, `${score}% of recommended protections are in place.`),
+          )
+        : null,
       h(
         'ul',
         { class: 'checks' },
@@ -129,20 +156,76 @@ function renderReport(r) {
   );
 
   const domains = s.thirdPartyHosts?.length
-    ? h('section', { class: 'domains' }, h('h2', { class: 'display' }, `Other domains this page contacted (${s.thirdPartyHosts.length})`), h('ul', {}, s.thirdPartyHosts.map((x) => h('li', {}, x))))
+    ? h('section', { class: 'domains', id: 'domains' }, h('h2', { class: 'display' }, `Other domains this page contacted (${s.thirdPartyHosts.length})`), h('ul', {}, s.thirdPartyHosts.map((x) => h('li', {}, x))))
     : null;
 
   const raw = h(
     'details',
-    { class: 'raw' },
+    { class: 'raw', id: 'headers' },
     h('summary', {}, `Response headers (${Object.keys(headers).length})`),
     Object.keys(headers).length
       ? dl(Object.keys(headers).sort().map((k) => [k, headers[k]]))
       : h('p', {}, 'Headers weren’t captured for this page. Reload it and scan again.'),
   );
 
-  main.replaceChildren(...[hero, warningBlock, strata, facts, domains, subdomainSection(r), raw].filter(Boolean));
+  const toc = pageNav([
+    ['stack', 'Stack'],
+    ['server', 'Server and speed'],
+    ['security', 'Security'],
+    domains ? ['domains', 'Other domains'] : null,
+    ['subdomains', 'Subdomains'],
+    ['headers', 'Response headers'],
+  ]);
+
+  main.replaceChildren(...[hero, stats, toc, warningBlock, strata, facts, domains, subdomainSection(r), raw].filter(Boolean));
+  watchSections(toc);
   if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+}
+
+function statTile(href, value, label, note, tone = '') {
+  const tile = h('a', { class: 'stat', href }, h('span', { class: 'stat-val display' }, value), h('span', { class: 'stat-label' }, label), h('span', { class: 'stat-note' }, note));
+  tile.dataset.tone = tone;
+  return tile;
+}
+
+// Sticky "jump to" bar. Opening the headers link also opens that collapsed section.
+function pageNav(items) {
+  return h(
+    'nav',
+    { class: 'toc', 'aria-label': 'Sections of this report' },
+    items.filter(Boolean).map(([id, label]) =>
+      h('a', {
+        href: `#${id}`,
+        'data-target': id,
+        onclick: () => {
+          const el = document.getElementById(id);
+          if (el?.tagName === 'DETAILS') el.open = true;
+        },
+      }, label),
+    ),
+  );
+}
+
+// Highlight the section currently in view.
+function watchSections(toc) {
+  if (!('IntersectionObserver' in window)) return;
+  const links = new Map([...toc.querySelectorAll('a')].map((a) => [a.dataset.target, a]));
+  const visible = new Set();
+  const io = new IntersectionObserver(
+    (entries) => {
+      for (const e of entries) (e.isIntersecting ? visible.add : visible.delete).call(visible, e.target.id);
+      const current = [...links.keys()].find((id) => visible.has(id));
+      for (const [id, a] of links) a.toggleAttribute('aria-current', id === current);
+      // On narrow screens the bar scrolls sideways: keep the highlighted link in sight.
+      const active = links.get(current);
+      if (active && toc.scrollWidth > toc.clientWidth) toc.scrollTo({ left: Math.max(0, active.offsetLeft - 12), behavior: 'smooth' });
+    },
+    { rootMargin: '-56px 0px -55% 0px' },
+  );
+  for (const id of links.keys()) {
+    const el = document.getElementById(id);
+    if (el) io.observe(el);
+  }
 }
 
 // ---------- Subdomains (public sources, runs when the report opens if auto lookup is on) ----------
@@ -154,6 +237,7 @@ function subdomainSection(r) {
 
   if (!domain) {
     body.append(h('p', { class: 'sub-note' }, 'Subdomain lookup isn’t available for this address.'));
+    queueMicrotask(() => showSubdomainStat('–', 'Not available for this address', 'muted'));
     return section;
   }
 
@@ -173,10 +257,12 @@ function subdomainSection(r) {
   body.replaceChildren(notice, view);
 
   const showIdle = () => {
+    showSubdomainStat('–', 'Not looked up yet', 'muted');
     view.replaceChildren(h('div', { class: 'sub-actions' }, h('button', { class: 'btn primary', onclick: () => run(false) }, 'Find subdomains')));
   };
 
   const showError = (message) => {
+    showSubdomainStat('–', 'Lookup failed', 'muted');
     view.replaceChildren(
       h('p', { class: 'sub-error', role: 'alert' }, message),
       h('div', { class: 'sub-actions' }, h('button', { class: 'btn', onclick: () => run(true) }, 'Try again')),
@@ -186,6 +272,7 @@ function subdomainSection(r) {
   let touched = false; // a lookup has started, so a late cache read mustn't replace it
   const run = async (refresh) => {
     touched = true;
+    showSubdomainStat('…', `Searching ${SOURCE_NAMES.length} sources`, 'busy');
     view.replaceChildren(h('div', { class: 'sub-actions' }, h('button', { class: 'btn primary', disabled: true }, `Searching ${SOURCE_NAMES.length} sources…`)));
     try {
       const result = await sendMessage({ type: 'findSubdomains', hostname: r.hostname, refresh });
@@ -231,6 +318,7 @@ function subdomainSection(r) {
 
     const sources = result.sources || [];
     const answered = sources.filter((x) => x.ok).length;
+    showSubdomainStat(String(result.names.length), `From ${answered} of ${sources.length} sources`);
     view.replaceChildren(
       h(
         'p',

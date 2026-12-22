@@ -14,11 +14,16 @@
         <p class="summary">
           <span id="summary">Reading this page…</span>
           <button class="link-btn" id="rescan" hidden>Scan again</button>
-          <button class="link-btn" id="find-subdomains" hidden>Subdomains</button>
         </p>
       </div>
       <div id="silhouette" class="head-shape"></div>
     </header>
+
+    <div class="quick" id="quick" hidden>
+      <div class="q-item" id="q-security"><span class="q-val display">–</span><span class="q-label">Security headers</span></div>
+      <div class="q-item" id="q-load"><span class="q-val display">–</span><span class="q-label">Fully loaded</span></div>
+      <button class="q-item q-link" id="find-subdomains" type="button"><span class="q-val display">–</span><span class="q-label">Subdomains</span></button>
+    </div>
 
     <div class="warnings" id="warnings" role="note" hidden></div>
 

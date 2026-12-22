@@ -4,7 +4,7 @@ import { groupByLayer, categoryLabel, toJSON, toMarkdown, reportFilename } from 
 const $ = (id) => document.getElementById(id);
 let report = null;
 let tabId = null;
-let savedSubdomains = null; // cached crt.sh lookup, only read from storage here
+let savedSubdomains = null; // latest subdomain lookup, included in exports
 
 init();
 
@@ -20,7 +20,6 @@ async function init() {
   $('search').addEventListener('input', () => renderLayers());
   const openReport = (hash = '') => chrome.tabs.create({ url: chrome.runtime.getURL(`src/report/report.html?id=${encodeURIComponent(report.id)}${hash}`) });
   $('open-report').addEventListener('click', () => openReport());
-  // The lookup itself is started from the report page, next to its privacy notice.
   $('find-subdomains').addEventListener('click', () => openReport('#subdomains'));
   $('export-json').addEventListener('click', () => download(reportFilename(report, 'json'), toJSON(report, { subdomains: savedSubdomains }), 'application/json'));
   $('export-md').addEventListener('click', () => download(reportFilename(report, 'md'), toMarkdown(report, { subdomains: savedSubdomains }), 'text/markdown'));
@@ -29,6 +28,32 @@ async function init() {
     flash(e.currentTarget, 'Copied');
   });
   load('getResult');
+}
+
+// Subdomains: if auto lookup is on (the default), start it now. The service worker keeps
+// going and saves the result even if the popup closes; a fresh saved result is reused.
+async function loadSubdomains(hostname) {
+  const link = $('find-subdomains');
+  link.hidden = false;
+  link.textContent = 'Subdomains';
+  link.title = 'Open the report’s subdomain list';
+  try {
+    const settings = await sendMessage({ type: 'getSettings' });
+    if (settings.autoSubdomains === false) {
+      savedSubdomains = await sendMessage({ type: 'getSubdomains', hostname });
+    } else {
+      link.textContent = 'Finding subdomains…';
+      const { cached, ...result } = await sendMessage({ type: 'findSubdomains', hostname });
+      savedSubdomains = result;
+    }
+    if (report?.hostname !== hostname) return;
+    if (savedSubdomains) link.textContent = `${savedSubdomains.names.length} ${savedSubdomains.names.length === 1 ? 'subdomain' : 'subdomains'}`;
+    else link.textContent = 'Subdomains';
+  } catch (err) {
+    if (report?.hostname !== hostname) return;
+    link.textContent = 'Subdomains';
+    link.title = err.message;
+  }
 }
 
 async function load(type) {
@@ -41,9 +66,7 @@ async function load(type) {
     report = await sendMessage({ type, tabId });
     $('hostname').textContent = report.hostname;
     $('actions').hidden = false;
-    $('find-subdomains').hidden = false;
-    $('find-subdomains').title = 'Open the report to look up subdomains in certificate logs';
-    sendMessage({ type: 'getSubdomains', hostname: report.hostname }).then((s) => (savedSubdomains = s), () => (savedSubdomains = null));
+    loadSubdomains(report.hostname);
     render();
   } catch (err) {
     report = null;

@@ -1,6 +1,6 @@
 import { h, download, silhouette, sendMessage } from '../shared/dom.js';
 import { groupByLayer, categoryLabel, toJSON, toMarkdown, reportFilename, formatBytes, formatMs } from '../shared/format.js';
-import { registrableDomain, filterHostnames } from '../shared/subdomains.js';
+import { registrableDomain, filterHostnames, SOURCE_NAMES } from '../shared/subdomains.js';
 
 const params = new URLSearchParams(location.search);
 const main = document.getElementById('main');
@@ -145,7 +145,7 @@ function renderReport(r) {
   if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
 }
 
-// ---------- Subdomains (opt-in crt.sh lookup) ----------
+// ---------- Subdomains (public sources, runs when the report opens if auto lookup is on) ----------
 function subdomainSection(r) {
   const domain = registrableDomain(r.hostname);
   const body = h('div', { class: 'sub-body', 'aria-live': 'polite' });
@@ -157,24 +157,36 @@ function subdomainSection(r) {
     return section;
   }
 
-  const notice = () => h('p', { class: 'sub-note' }, `Searches public certificate transparency logs for ${domain}. This sends the domain name to crt.sh.`);
+  let auto = true;
+  const autoBox = h('input', { type: 'checkbox', id: 'sub-auto' });
+  autoBox.addEventListener('change', () => {
+    auto = autoBox.checked;
+    sendMessage({ type: 'setSettings', settings: { autoSubdomains: auto } }).catch(() => {});
+  });
+  const notice = h(
+    'div',
+    { class: 'sub-notice' },
+    h('p', { class: 'sub-note' }, `Searches ${SOURCE_NAMES.length} public sources for names under ${domain}: ${SOURCE_NAMES.join(', ')}. This sends the domain name to them.`),
+    h('label', { class: 'sub-auto', for: 'sub-auto' }, autoBox, 'Look up automatically when StackLens opens'),
+  );
+  const view = h('div', { class: 'sub-view' });
+  body.replaceChildren(notice, view);
 
   const showIdle = () => {
-    body.replaceChildren(notice(), h('div', { class: 'sub-actions' }, h('button', { class: 'btn primary', onclick: () => run(false) }, 'Find subdomains')));
+    view.replaceChildren(h('div', { class: 'sub-actions' }, h('button', { class: 'btn primary', onclick: () => run(false) }, 'Find subdomains')));
   };
 
   const showError = (message) => {
-    body.replaceChildren(
-      notice(),
+    view.replaceChildren(
       h('p', { class: 'sub-error', role: 'alert' }, message),
       h('div', { class: 'sub-actions' }, h('button', { class: 'btn', onclick: () => run(true) }, 'Try again')),
     );
   };
 
-  let touched = false; // the user started a lookup, so a late cache read mustn't replace it
+  let touched = false; // a lookup has started, so a late cache read mustn't replace it
   const run = async (refresh) => {
     touched = true;
-    body.replaceChildren(notice(), h('div', { class: 'sub-actions' }, h('button', { class: 'btn primary', disabled: true }, 'Searching certificate logs…')));
+    view.replaceChildren(h('div', { class: 'sub-actions' }, h('button', { class: 'btn primary', disabled: true }, `Searching ${SOURCE_NAMES.length} sources…`)));
     try {
       const result = await sendMessage({ type: 'findSubdomains', hostname: r.hostname, refresh });
       if (!section.isConnected) return;
@@ -196,7 +208,7 @@ function subdomainSection(r) {
       current = filterHostnames(result.names, filter.value);
       const visible = current.slice(0, SUBDOMAIN_RENDER_LIMIT);
       list.replaceChildren(...visible.map((n) => h('li', {}, n)));
-      if (!current.length) list.replaceChildren(h('li', { class: 'sub-empty' }, result.names.length ? 'No subdomains match that filter.' : 'No certificates list any subdomains.'));
+      if (!current.length) list.replaceChildren(h('li', { class: 'sub-empty' }, result.names.length ? 'No subdomains match that filter.' : 'None of the sources know any subdomains.'));
       const total = result.names.length;
       shown.textContent =
         current.length === total && visible.length === total
@@ -217,13 +229,27 @@ function subdomainSection(r) {
       setTimeout(() => (copyBtn.textContent = 'Copy list'), 1500);
     });
 
-    body.replaceChildren(
+    const sources = result.sources || [];
+    const answered = sources.filter((x) => x.ok).length;
+    view.replaceChildren(
       h(
         'p',
         { class: 'sub-meta' },
         h('span', { class: 'sub-count display' }, result.names.length),
-        ` ${result.names.length === 1 ? 'name' : 'names'} under ${result.domain}, from certificate logs via crt.sh, checked ${longFmt.format(new Date(result.fetchedAt))}. `,
+        ` ${result.names.length === 1 ? 'name' : 'names'} under ${result.domain}, from ${answered} of ${sources.length} sources, checked ${longFmt.format(new Date(result.fetchedAt))}. `,
         h('button', { class: 'link-btn', onclick: () => run(true) }, 'Check again'),
+      ),
+      h(
+        'ul',
+        { class: 'sub-sources', 'aria-label': 'Sources' },
+        sources.map((x) =>
+          h(
+            'li',
+            { class: x.ok ? 'ok' : 'bad', title: x.ok ? `${x.count} found` : x.error },
+            h('span', { class: 'src-name' }, x.name),
+            h('span', { class: 'src-state' }, x.ok ? String(x.count) : x.error),
+          ),
+        ),
       ),
       result.names.length
         ? h(
@@ -236,21 +262,35 @@ function subdomainSection(r) {
         : null,
       shown,
       list,
-      h('p', { class: 'sub-note' }, 'Names come from issued certificates. Some may no longer exist; StackLens doesn’t contact them.'),
+      h('p', { class: 'sub-note sub-foot' }, 'Names come from certificates, archives, DNS datasets and public scans. Some may no longer exist; StackLens doesn’t contact them.'),
     );
     render();
   };
 
-  showIdle();
-  // Show an earlier lookup if one is saved. Reading the cache sends nothing to crt.sh.
-  sendMessage({ type: 'getSubdomains', hostname: r.hostname })
-    .then((cached) => {
-      if (cached && section.isConnected && !touched) {
-        subdomains.result = stripLookupFlags(cached);
-        showResults(subdomains.result);
+  view.replaceChildren(h('p', { class: 'sub-note' }, 'Checking for a saved lookup…'));
+  Promise.all([sendMessage({ type: 'getSettings' }).catch(() => ({})), sendMessage({ type: 'getSubdomains', hostname: r.hostname }).catch(() => null)]).then(([settings, cached]) => {
+    if (!section.isConnected || touched) return;
+    auto = settings.autoSubdomains !== false;
+    autoBox.checked = auto;
+    if (cached?.sources) {
+      // Saved lookup (shown even if older than a day; "Check again" refreshes it).
+      subdomains.result = stripLookupFlags(cached);
+      showResults(subdomains.result);
+      if (auto) {
+        // findSubdomains reuses a fresh cache, so this only asks the sources when it's stale.
+        sendMessage({ type: 'findSubdomains', hostname: r.hostname }).then((fresh) => {
+          if (section.isConnected && !touched && fresh.fetchedAt !== cached.fetchedAt) {
+            subdomains.result = stripLookupFlags(fresh);
+            showResults(subdomains.result);
+          }
+        }, () => {});
       }
-    })
-    .catch(() => {});
+    } else if (auto) {
+      run(false);
+    } else {
+      showIdle();
+    }
+  });
   return section;
 }
 

@@ -1,7 +1,6 @@
-// Passive subdomain discovery helpers: registrable-domain derivation, hostname normalization
-// and parsing of crt.sh (certificate transparency) results. Pure functions, no chrome.* or DOM.
+// Passive subdomain discovery helpers: registrable-domain derivation, hostname normalization,
+// the public sources we ask, and parsers for their answers. Pure functions, no chrome.* or DOM.
 
-export const CRTSH_SOURCE = 'crt.sh';
 export const SUBDOMAIN_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 // Common multi-label public suffixes, plus a few hosting platforms where every customer gets
@@ -98,29 +97,119 @@ export function registrableDomain(hostname) {
   return labels.slice(-2).join('.');
 }
 
-/** crt.sh JSON search for every certificate issued to the domain or any of its subdomains. */
-export function crtShUrl(domain) {
-  return `https://crt.sh/?q=${encodeURIComponent(`%.${domain}`)}&output=json`;
-}
+const inDomain = (host, base) => host === base || host.endsWith(`.${base}`);
 
-/**
- * Turn crt.sh JSON rows into a sorted, de-duplicated list of hostnames under `domain`.
- * Each row has `common_name` and `name_value` (SANs separated by newlines).
- */
-export function parseCrtSh(rows, domain) {
-  if (!Array.isArray(rows)) throw new TypeError('crt.sh returned an unexpected response.');
+/** Normalize, keep only names under `domain`, de-duplicate and sort. */
+export function cleanHostnames(values, domain) {
   const base = normalizeHostname(domain);
   if (!base) throw new TypeError(`Not a valid domain: ${domain}`);
   const names = new Set();
-  for (const row of rows) {
-    if (!row || typeof row !== 'object') continue;
-    const values = [row.common_name, ...String(row.name_value ?? '').split(/\s+/)];
-    for (const value of values) {
-      const host = normalizeHostname(value);
-      if (host && (host === base || host.endsWith(`.${base}`))) names.add(host);
-    }
+  for (const value of values) {
+    const host = normalizeHostname(value);
+    if (host && inDomain(host, base)) names.add(host);
   }
   return sortHostnames([...names], base);
+}
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Pull every hostname under `domain` out of free text or HTML. */
+export function extractHostnames(text, domain) {
+  const base = normalizeHostname(domain);
+  if (!base) throw new TypeError(`Not a valid domain: ${domain}`);
+  const re = new RegExp(`(?<![a-z0-9_.-])((?:[a-z0-9_*-]+\\.)*${escapeRe(base)})(?![a-z0-9_-]|\\.[a-z0-9])`, 'gi');
+  return cleanHostnames(String(text ?? '').match(re) || [], base);
+}
+
+/** A source answered, but not with something we can use. The message is shown to the user. */
+export class SourceError extends Error {}
+
+const expectArray = (data) => {
+  if (!Array.isArray(data)) throw new SourceError('sent back something that isn’t a list of results');
+  return data;
+};
+
+/**
+ * Public sources that need no API key. Each one: how to ask (url, format) and how to read the
+ * answer (parse -> hostnames, before cleaning). All are passive: they search data others
+ * collected (certificates, crawls, scans); nothing touches the target's servers.
+ */
+export const SOURCES = [
+  {
+    id: 'crtsh',
+    name: 'crt.sh',
+    kind: 'Certificate logs',
+    timeoutMs: 30000,
+    format: 'json',
+    url: (d) => `https://crt.sh/?q=${encodeURIComponent(`%.${d}`)}&output=json`,
+    parse: (rows) => expectArray(rows).flatMap((r) => (r && typeof r === 'object' ? [r.common_name, ...String(r.name_value ?? '').split(/\s+/)] : [])),
+  },
+  {
+    id: 'certspotter',
+    name: 'Cert Spotter',
+    kind: 'Certificate logs',
+    format: 'json',
+    url: (d) => `https://api.certspotter.com/v1/issuances?domain=${encodeURIComponent(d)}&include_subdomains=true&expand=dns_names`,
+    parse: (rows) => expectArray(rows).flatMap((r) => (Array.isArray(r?.dns_names) ? r.dns_names : [])),
+  },
+  {
+    id: 'hackertarget',
+    name: 'HackerTarget',
+    kind: 'DNS records',
+    format: 'text',
+    url: (d) => `https://api.hackertarget.com/hostsearch/?q=${encodeURIComponent(d)}`,
+    parse: (text) => {
+      const body = String(text).trim();
+      // Errors come back as HTTP 200 with a one-line message.
+      if (/api count exceeded|quota/i.test(body)) throw new SourceError('daily free limit reached');
+      if (/^error\b/i.test(body)) throw new SourceError(body.slice(0, 120));
+      if (/no records found/i.test(body)) return [];
+      return body.split(/\r?\n/).map((line) => line.split(',')[0]);
+    },
+  },
+  {
+    id: 'wayback',
+    name: 'Wayback Machine',
+    kind: 'Web archive',
+    format: 'text',
+    url: (d) => `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(`*.${d}`)}&fl=original&collapse=urlkey&limit=20000`,
+    parse: (text) =>
+      String(text)
+        .split(/\r?\n/)
+        .map((line) => line.trim().match(/^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/]*@)?([^/:?#\s]+)/i)?.[1]),
+  },
+  {
+    id: 'urlscan',
+    name: 'URLScan',
+    kind: 'Public scans',
+    format: 'json',
+    url: (d) => `https://urlscan.io/api/v1/search/?q=${encodeURIComponent(`domain:${d}`)}&size=100`,
+    parse: (data) => {
+      if (!data || !Array.isArray(data.results)) throw new SourceError('sent back something that isn’t a list of results');
+      return data.results.flatMap((r) => [r?.page?.domain, r?.task?.domain]);
+    },
+  },
+  {
+    id: 'rapiddns',
+    name: 'RapidDNS',
+    kind: 'DNS records',
+    format: 'html',
+    url: (d) => `https://rapiddns.io/subdomain/${encodeURIComponent(d)}?full=1`,
+    // Web page, not an API: take every hostname under the domain that appears in it.
+    parse: (html, domain) => extractHostnames(html, domain),
+  },
+];
+
+export const SOURCE_NAMES = SOURCES.map((s) => s.name);
+
+/** Run one source's parser on its raw answer and clean the names. */
+export function parseSource(source, body, domain) {
+  return cleanHostnames(source.parse(body, domain).filter(Boolean), domain);
+}
+
+/** Back-compat helper for crt.sh rows (used by tests and the dev mock). */
+export function parseCrtSh(rows, domain) {
+  return parseSource(SOURCES[0], rows, domain);
 }
 
 /** Apex first, then alphabetical. */
@@ -128,21 +217,44 @@ export function sortHostnames(names, apex) {
   return [...names].sort((a, b) => (a === apex ? -1 : b === apex ? 1 : a.localeCompare(b)));
 }
 
-/** Plain-language explanation for a failed crt.sh lookup. */
-export function crtShErrorMessage({ status, timedOut = false, offline = false, badBody = false } = {}) {
-  if (timedOut) return 'crt.sh took too long to answer. It is often slow for large domains; try again in a minute.';
-  if (offline) return 'Couldn’t reach crt.sh. Check your connection, or crt.sh may be down.';
-  if (status === 429) return 'crt.sh is rate limiting requests. Wait a minute and try again.';
-  if (status === 502 || status === 503 || status === 504) return `crt.sh is down or overloaded right now (HTTP ${status}). Try again later.`;
-  if (status >= 500) return `crt.sh had an internal error (HTTP ${status}). Try again later.`;
-  if (status && status !== 200) return `crt.sh refused the lookup (HTTP ${status}).`;
-  if (badBody) return 'crt.sh sent back something that isn’t a list of certificates. It may be overloaded; try again later.';
-  return 'The subdomain lookup failed.';
+/** Short plain-language reason a source failed, e.g. "rate limited, try again in a minute". */
+export function sourceErrorMessage({ status, timedOut = false, offline = false, badBody = false } = {}) {
+  if (timedOut) return 'took too long to answer';
+  if (offline) return 'couldn’t be reached';
+  if (status === 429) return 'rate limited, try again in a minute';
+  if (status === 401 || status === 403) return `refused the request (HTTP ${status})`;
+  if (status === 502 || status === 503 || status === 504) return `down or overloaded (HTTP ${status})`;
+  if (status >= 500) return `had an internal error (HTTP ${status})`;
+  if (status && status !== 200) return `refused the lookup (HTTP ${status})`;
+  if (badBody) return 'sent back something that isn’t a list of results';
+  return 'failed';
 }
 
-/** True when a cached lookup is still fresh enough to reuse without asking crt.sh again. */
+/**
+ * Merge per-source outcomes into one result. `outcomes` is
+ * [{ id, name, ok: true, names } | { id, name, ok: false, error }].
+ * Throws when no source answered.
+ */
+export function mergeSourceResults(domain, outcomes, fetchedAt = new Date().toISOString()) {
+  const base = normalizeHostname(domain);
+  const ok = outcomes.filter((o) => o.ok);
+  if (!ok.length) {
+    const reasons = outcomes.map((o) => `${o.name} ${o.error}`).join('; ');
+    throw new Error(`None of the sources answered. ${reasons}.`);
+  }
+  const foundBy = new Map();
+  for (const o of ok) for (const n of o.names) foundBy.set(n, (foundBy.get(n) || 0) + 1);
+  return {
+    domain: base,
+    names: sortHostnames([...foundBy.keys()], base),
+    fetchedAt,
+    sources: outcomes.map((o) => (o.ok ? { id: o.id, name: o.name, ok: true, count: o.names.length } : { id: o.id, name: o.name, ok: false, error: o.error })),
+  };
+}
+
+/** True when a cached lookup is still fresh enough to reuse. */
 export function isFresh(entry, now = Date.now(), ttl = SUBDOMAIN_CACHE_TTL_MS) {
-  if (!entry?.fetchedAt) return false;
+  if (!entry?.fetchedAt || !Array.isArray(entry.sources)) return false; // older single-source entries are refetched
   const age = now - new Date(entry.fetchedAt).getTime();
   return age >= 0 && age < ttl;
 }

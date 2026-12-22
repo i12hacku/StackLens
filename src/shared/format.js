@@ -147,8 +147,11 @@ export function toMarkdown(report, { subdomains } = {}) {
       '',
       `## Subdomains (${subdomains.names.length})`,
       '',
-      `Found in certificate transparency logs for ${md(subdomains.domain)} via ${md(subdomains.source || 'crt.sh')} on ${new Date(subdomains.fetchedAt).toLocaleString()}.`,
+      `Names under ${md(subdomains.domain)}, looked up ${new Date(subdomains.fetchedAt).toLocaleString()}.`,
       '',
+      ...(subdomains.sources?.length
+        ? [`Sources: ${subdomains.sources.map((x) => `${md(x.name)} ${x.ok ? `(${x.count})` : `(failed: ${md(x.error)})`}`).join(', ')}.`, '']
+        : []),
       ...subdomains.names.map((n) => `- ${md(n)}`),
     );
   }

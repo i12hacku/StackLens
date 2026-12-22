@@ -4,8 +4,12 @@ import {
   normalizeHostname,
   registrableDomain,
   parseCrtSh,
-  crtShUrl,
-  crtShErrorMessage,
+  sourceErrorMessage,
+  SOURCES,
+  parseSource,
+  extractHostnames,
+  mergeSourceResults,
+  SourceError,
   isFresh,
   filterHostnames,
 } from '../src/shared/subdomains.js';
@@ -41,8 +45,12 @@ test('registrableDomain returns null where a lookup makes no sense', () => {
   }
 });
 
-test('crtShUrl wildcards the domain', () => {
-  assert.equal(crtShUrl('example.co.uk'), 'https://crt.sh/?q=%25.example.co.uk&output=json');
+const source = (id) => SOURCES.find((x) => x.id === id);
+
+test('six sources, all keyless, with expected URLs', () => {
+  assert.deepEqual(SOURCES.map((x) => x.name), ['crt.sh', 'Cert Spotter', 'HackerTarget', 'Wayback Machine', 'URLScan', 'RapidDNS']);
+  assert.equal(source('crtsh').url('example.co.uk'), 'https://crt.sh/?q=%25.example.co.uk&output=json');
+  for (const x of SOURCES) assert.match(x.url('example.com'), /^https:\/\/[^/]+\/.*example\.com/);
 });
 
 test('parseCrtSh dedupes, strips wildcards, lowercases, filters and sorts', () => {
@@ -59,24 +67,78 @@ test('parseCrtSh dedupes, strips wildcards, lowercases, filters and sorts', () =
 });
 
 test('parseCrtSh rejects non-array responses', () => {
-  assert.throws(() => parseCrtSh({ error: 'x' }, 'example.com'), /unexpected/);
+  assert.throws(() => parseCrtSh({ error: 'x' }, 'example.com'), SourceError);
   assert.deepEqual(parseCrtSh([], 'example.com'), []);
 });
 
-test('crtShErrorMessage explains each failure', () => {
-  assert.match(crtShErrorMessage({ timedOut: true }), /too long/);
-  assert.match(crtShErrorMessage({ status: 429 }), /rate limiting/);
-  assert.match(crtShErrorMessage({ status: 503 }), /down or overloaded/);
-  assert.match(crtShErrorMessage({ status: 500 }), /internal error/);
-  assert.match(crtShErrorMessage({ status: 404 }), /HTTP 404/);
-  assert.match(crtShErrorMessage({ offline: true }), /Couldn’t reach/);
-  assert.match(crtShErrorMessage({ badBody: true }), /isn’t a list/);
+test('sourceErrorMessage explains each failure', () => {
+  assert.match(sourceErrorMessage({ timedOut: true }), /too long/);
+  assert.match(sourceErrorMessage({ status: 429 }), /rate limited/);
+  assert.match(sourceErrorMessage({ status: 503 }), /down or overloaded/);
+  assert.match(sourceErrorMessage({ status: 500 }), /internal error/);
+  assert.match(sourceErrorMessage({ status: 403 }), /refused the request/);
+  assert.match(sourceErrorMessage({ status: 404 }), /HTTP 404/);
+  assert.match(sourceErrorMessage({ offline: true }), /couldn’t be reached/);
+  assert.match(sourceErrorMessage({ badBody: true }), /isn’t a list/);
+});
+
+test('Cert Spotter parser reads dns_names', () => {
+  const rows = [{ dns_names: ['example.com', '*.example.com', 'shop.example.com'] }, { dns_names: ['other.org'] }, {}];
+  assert.deepEqual(parseSource(source('certspotter'), rows, 'example.com'), ['example.com', 'shop.example.com']);
+  assert.throws(() => parseSource(source('certspotter'), { code: 'rate_limited' }, 'example.com'), SourceError);
+});
+
+test('HackerTarget parser reads host,ip lines and its in-band errors', () => {
+  const text = 'www.example.com,93.184.216.34\nmail.example.com,1.2.3.4\nexample.com,93.184.216.34\n';
+  assert.deepEqual(parseSource(source('hackertarget'), text, 'example.com'), ['example.com', 'mail.example.com', 'www.example.com']);
+  assert.throws(() => parseSource(source('hackertarget'), 'API count exceeded - Increase Quota with Membership', 'example.com'), /daily free limit/);
+  assert.throws(() => parseSource(source('hackertarget'), 'error check your search parameter', 'example.com'), SourceError);
+  assert.deepEqual(parseSource(source('hackertarget'), 'No records found', 'example.com'), []);
+});
+
+test('Wayback parser takes hosts from archived URLs', () => {
+  const text = 'http://www.example.com/\nhttps://Blog.Example.com:443/post?id=1\nhttp://user@ftp.example.com/x\nhttp://example.com.evil.net/\n\n';
+  assert.deepEqual(parseSource(source('wayback'), text, 'example.com'), ['blog.example.com', 'ftp.example.com', 'www.example.com']);
+});
+
+test('URLScan parser reads page and task domains', () => {
+  const data = { results: [{ page: { domain: 'app.example.com' }, task: { domain: 'example.com' } }, { page: { domain: 'cdn.other.net' } }] };
+  assert.deepEqual(parseSource(source('urlscan'), data, 'example.com'), ['example.com', 'app.example.com']);
+  assert.throws(() => parseSource(source('urlscan'), { message: 'nope' }, 'example.com'), SourceError);
+});
+
+test('RapidDNS parser pulls hostnames out of HTML', () => {
+  const html = '<table><tr><td>API.example.com</td><td><a href="/subdomain/x">dev.api.example.com</a></td></tr><td>example.community</td><td>notexample.com</td><td>example.com.evil.net</td></table>';
+  assert.deepEqual(parseSource(source('rapiddns'), html, 'example.com'), ['api.example.com', 'dev.api.example.com']);
+  assert.deepEqual(extractHostnames('Visit www.example.com.', 'example.com'), ['www.example.com']);
+});
+
+test('mergeSourceResults unions names and keeps per-source status', () => {
+  const merged = mergeSourceResults(
+    'example.com',
+    [
+      { id: 'a', name: 'A', ok: true, names: ['www.example.com', 'example.com'] },
+      { id: 'b', name: 'B', ok: false, error: 'rate limited, try again in a minute' },
+      { id: 'c', name: 'C', ok: true, names: ['api.example.com', 'www.example.com'] },
+    ],
+    '2026-01-01T00:00:00Z',
+  );
+  assert.deepEqual(merged.names, ['example.com', 'api.example.com', 'www.example.com']);
+  assert.deepEqual(merged.sources.map((x) => [x.name, x.ok, x.count ?? x.error]), [['A', true, 2], ['B', false, 'rate limited, try again in a minute'], ['C', true, 2]]);
+});
+
+test('mergeSourceResults throws when every source failed', () => {
+  assert.throws(
+    () => mergeSourceResults('example.com', [{ id: 'a', name: 'crt.sh', ok: false, error: 'took too long to answer' }, { id: 'b', name: 'URLScan', ok: false, error: 'couldn’t be reached' }]),
+    /None of the sources answered\. crt\.sh took too long to answer; URLScan couldn’t be reached\./,
+  );
 });
 
 test('isFresh uses the cache timestamp', () => {
   const now = Date.parse('2026-01-02T00:00:00Z');
-  assert.equal(isFresh({ fetchedAt: '2026-01-01T12:00:00Z' }, now), true);
-  assert.equal(isFresh({ fetchedAt: '2025-12-31T00:00:00Z' }, now), false);
+  assert.equal(isFresh({ fetchedAt: '2026-01-01T12:00:00Z', sources: [] }, now), true);
+  assert.equal(isFresh({ fetchedAt: '2025-12-31T00:00:00Z', sources: [] }, now), false);
+  assert.equal(isFresh({ fetchedAt: '2026-01-01T12:00:00Z' }, now), false, 'old crt.sh-only entries are refetched');
   assert.equal(isFresh(null, now), false);
 });
 
@@ -94,11 +156,17 @@ test('exports include subdomains when provided', () => {
     technologies: [],
     security: { checks: [] },
   };
-  const subdomains = { domain: 'example.com', names: ['example.com', 'api.example.com'], fetchedAt: '2026-01-01T00:00:00Z', source: 'crt.sh' };
+  const subdomains = {
+    domain: 'example.com',
+    names: ['example.com', 'api.example.com'],
+    fetchedAt: '2026-01-01T00:00:00Z',
+    sources: [{ id: 'crtsh', name: 'crt.sh', ok: true, count: 2 }, { id: 'urlscan', name: 'URLScan', ok: false, error: 'rate limited, try again in a minute' }],
+  };
   assert.deepEqual(JSON.parse(toJSON(report, { subdomains })).subdomains.names, subdomains.names);
   assert.equal(JSON.parse(toJSON(report)).subdomains, undefined);
   const md = toMarkdown(report, { subdomains });
   assert.match(md, /## Subdomains \(2\)/);
   assert.match(md, /- api\.example\.com/);
+  assert.match(md, /Sources: crt\.sh \(2\), URLScan \(failed: rate limited, try again in a minute\)\./);
   assert.doesNotMatch(toMarkdown(report), /## Subdomains/);
 });

@@ -25,9 +25,40 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.summary { margin: 5px 0 0; color: var(--ink-soft); }
-.summary .link-btn { display: block; margin-top: 3px; font-size: 12px; }
+.summary { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 10px; row-gap: 2px; margin: 5px 0 0; color: var(--ink-soft); }
+.summary .link-btn { font-size: 12px; }
+.summary .link-btn[hidden] { display: none; }
 .head-shape { flex: none; }
+
+/* ── Quick facts: three numbers worth knowing before opening anything ── */
+.quick {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.quick[hidden] { display: none; }
+.q-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 8px 12px 9px 18px;
+  border: 0;
+  background: none;
+  text-align: left;
+  min-width: 0;
+}
+.q-item + .q-item { border-left: 1px solid var(--line); }
+.q-val { font-size: 20px; line-height: 1.1; }
+.q-label { font-size: 11.5px; color: var(--ink-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.q-item[data-tone='good'] .q-val { color: var(--ok); }
+.q-item[data-tone='fair'] .q-val { color: var(--ochre-ink); }
+.q-item[data-tone='poor'] .q-val { color: var(--bad); }
+.q-item[data-tone='muted'] .q-val, .q-item[data-tone='busy'] .q-val { color: var(--ink-faint); }
+.q-item[data-tone='busy'] .q-val { animation: pulse 1.2s ease-in-out infinite; }
+.q-link { cursor: pointer; position: relative; }
+.q-link:hover { background: var(--hover); }
+.q-link::after { content: '›'; position: absolute; right: 10px; top: 50%; transform: translateY(-50%); color: var(--ink-faint); font-size: 16px; }
 
 /* ── Warnings ─────────────────────────────────────── */
 .warnings {
@@ -54,7 +85,7 @@ body {
 }
 
 /* ── Layers: each has a colored rail; together they read as one core sample ── */
-main { flex: 1; overflow-y: auto; max-height: 430px; }
+main { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 
 .layer {
   --rail: var(--s1);
@@ -99,6 +130,8 @@ details.tech summary:hover { background: var(--hover); }
 .t-flag { font-size: 11.5px; border-radius: 3px; padding: 0 5px; }
 .t-flag.issue { background: var(--ochre); color: #3d2a02; font-weight: 600; }
 .t-flag.likely { color: var(--ink-faint); border: 1px solid var(--line); }
+.t-chev { flex: none; width: 7px; height: 7px; margin-left: 2px; border-right: 1.5px solid var(--ink-faint); border-bottom: 1.5px solid var(--ink-faint); transform: rotate(-45deg); transition: transform 0.15s; align-self: center; }
+details.tech[open] .t-chev { transform: translate(0, -2px) rotate(45deg); }
 .t-cat { margin-left: auto; color: var(--ink-faint); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 45%; }
 
 .t-detail { padding: 2px 8px 10px; font-size: 12px; color: var(--ink-soft); }
@@ -110,6 +143,21 @@ details.tech summary:hover { background: var(--hover); }
 .message { padding: 40px 28px; text-align: center; color: var(--ink-soft); }
 .message.error { color: var(--bad); }
 .message p { margin: 0 auto; max-width: 30ch; }
+/* ── Loading skeleton: the four layers, before they're known ── */
+.sk-layer { --rail: var(--s1); border-left: 6px solid var(--rail); border-bottom: 1px solid var(--line); padding: 12px 18px 12px 18px; display: grid; gap: 8px; opacity: 0.55; }
+.sk-layer[data-i='1'] { --rail: var(--s2); }
+.sk-layer[data-i='2'] { --rail: var(--s3); }
+.sk-layer[data-i='3'] { --rail: var(--s4); border-bottom: 0; }
+.sk-line { display: block; height: 10px; width: 62%; border-radius: 3px; background: var(--line); animation: pulse 1.2s ease-in-out infinite; animation-delay: calc(var(--i) * 120ms); }
+.sk-line.wide { width: 38%; height: 13px; background: var(--hover); }
+.sk-line.short { width: 44%; }
+
+@keyframes pulse { 50% { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) {
+  .sk-line, .q-item[data-tone='busy'] .q-val { animation: none; }
+  .t-chev { transition: none; }
+}
+
 .no-match { padding: 18px; color: var(--ink-faint); text-align: center; }
 
 /* ── Footer actions ───────────────────────────────── */

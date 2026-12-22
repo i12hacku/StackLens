@@ -2,13 +2,20 @@
 import { collectPageData } from './collector.js';
 import { detect, getCollectorSpec } from './detector.js';
 import { securityChecks } from './shared/format.js';
+import { SOURCES, SourceError, parseSource, sourceErrorMessage, mergeSourceResults, isFresh, registrableDomain } from './shared/subdomains.js';
 
 const SCANNABLE = /^https?:\/\//i;
 const HISTORY_KEY = 'history';
 const HISTORY_LIMIT = 50;
 const AUTO_SCAN_DELAY_MS = 1200;
 
+const SUBDOMAIN_KEY = (domain) => `subdomains:${domain}`;
+const SOURCE_TIMEOUT_MS = 25000;
+const SETTINGS_KEY = 'settings';
+const DEFAULT_SETTINGS = { autoSubdomains: true };
+
 const inflight = new Map(); // tabId -> Promise<report>
+const subdomainLookups = new Map(); // domain -> Promise<result>
 const autoScanTimers = new Map();
 
 // ---------- Response headers (main document only) ----------
@@ -79,8 +86,23 @@ async function handleMessage(msg) {
     case 'getHistory':
       return (await chrome.storage.local.get(HISTORY_KEY))[HISTORY_KEY] || [];
     case 'clearHistory':
-      await chrome.storage.local.remove(HISTORY_KEY);
+      // Saved subdomain lookups go with the history.
+      await chrome.storage.local.remove([HISTORY_KEY, ...Object.keys(await chrome.storage.local.get(null)).filter((k) => k.startsWith('subdomains:'))]);
       return [];
+    case 'getSubdomains':
+      // Cache only: never contacts crt.sh.
+      return getCachedSubdomains(msg.hostname);
+    case 'getSettings':
+      return getSettings();
+    case 'setSettings': {
+      const next = { ...(await getSettings()), ...msg.settings };
+      await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+      return next;
+    }
+    case 'findSubdomains':
+      // Sent when the popup/report opens (if auto lookup is on) or on a click: sends the
+      // registrable domain to the public sources in SOURCES.
+      return findSubdomains(msg.hostname, { refresh: Boolean(msg.refresh) });
     default:
       throw new Error(`Unknown message type: ${msg?.type}`);
   }
@@ -195,4 +217,86 @@ async function addToHistory(report) {
   // One entry per URL: newest wins.
   const next = [report, ...history.filter((r) => r.url !== report.url)].slice(0, HISTORY_LIMIT);
   await chrome.storage.local.set({ [HISTORY_KEY]: next });
+}
+
+// ---------- Settings ----------
+async function getSettings() {
+  return { ...DEFAULT_SETTINGS, ...((await chrome.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY] || {}) };
+}
+
+// ---------- Passive subdomain lookup (public sources, no API keys) ----------
+function domainFor(hostname) {
+  const domain = registrableDomain(hostname);
+  if (!domain) throw new Error(`Subdomains can’t be looked up for “${hostname}”.`);
+  return domain;
+}
+
+async function getCachedSubdomains(hostname) {
+  const domain = domainFor(hostname);
+  const key = SUBDOMAIN_KEY(domain);
+  return (await chrome.storage.local.get(key))[key] || null;
+}
+
+async function findSubdomains(hostname, { refresh = false } = {}) {
+  const domain = domainFor(hostname);
+  if (!refresh) {
+    const cached = await getCachedSubdomains(hostname);
+    if (isFresh(cached)) return { ...cached, cached: true };
+  }
+  if (subdomainLookups.has(domain)) return subdomainLookups.get(domain);
+  const p = queryAllSources(domain).finally(() => subdomainLookups.delete(domain));
+  subdomainLookups.set(domain, p);
+  return p;
+}
+
+/** Ask every source at once. Any that fail are reported; the rest are merged. */
+async function queryAllSources(domain) {
+  const outcomes = await Promise.all(
+    SOURCES.map((source) =>
+      querySource(source, domain).then(
+        (names) => ({ id: source.id, name: source.name, ok: true, names }),
+        (err) => ({ id: source.id, name: source.name, ok: false, error: err.message }),
+      ),
+    ),
+  );
+  const result = mergeSourceResults(domain, outcomes); // throws if every source failed
+  await chrome.storage.local.set({ [SUBDOMAIN_KEY(domain)]: result });
+  return result;
+}
+
+async function querySource(source, domain) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), source.timeoutMs || SOURCE_TIMEOUT_MS);
+  let body;
+  try {
+    const res = await fetch(source.url(domain), {
+      credentials: 'omit',
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer',
+      headers: { Accept: source.format === 'json' ? 'application/json' : 'text/plain, text/html;q=0.9, */*;q=0.5' },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new SourceError(sourceErrorMessage({ status: res.status }));
+    const text = await res.text();
+    if (source.format === 'json') {
+      try {
+        body = JSON.parse(text);
+      } catch {
+        throw new SourceError(sourceErrorMessage({ badBody: true }));
+      }
+    } else {
+      body = text;
+    }
+  } catch (err) {
+    if (err instanceof SourceError) throw err;
+    if (err.name === 'AbortError') throw new SourceError(sourceErrorMessage({ timedOut: true }));
+    throw new SourceError(sourceErrorMessage({ offline: true }));
+  } finally {
+    clearTimeout(timer);
+  }
+  try {
+    return parseSource(source, body, domain);
+  } catch (err) {
+    throw new SourceError(err instanceof SourceError ? err.message : sourceErrorMessage({ badBody: true }));
+  }
 }

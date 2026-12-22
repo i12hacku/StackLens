@@ -1,9 +1,10 @@
 import { h, download, silhouette, sendMessage } from '../shared/dom.js';
-import { groupByLayer, categoryLabel, toJSON, toMarkdown, reportFilename } from '../shared/format.js';
+import { groupByLayer, categoryLabel, toJSON, toMarkdown, reportFilename, formatMs } from '../shared/format.js';
 
 const $ = (id) => document.getElementById(id);
 let report = null;
 let tabId = null;
+let savedSubdomains = null; // latest subdomain lookup, included in exports
 
 init();
 
@@ -17,33 +18,77 @@ async function init() {
   }
   $('rescan').addEventListener('click', () => load('scan'));
   $('search').addEventListener('input', () => renderLayers());
-  $('open-report').addEventListener('click', () => {
-    chrome.tabs.create({ url: chrome.runtime.getURL(`src/report/report.html?id=${encodeURIComponent(report.id)}`) });
-  });
-  $('export-json').addEventListener('click', () => download(reportFilename(report, 'json'), toJSON(report), 'application/json'));
-  $('export-md').addEventListener('click', () => download(reportFilename(report, 'md'), toMarkdown(report), 'text/markdown'));
+  const openReport = (hash = '') => chrome.tabs.create({ url: chrome.runtime.getURL(`src/report/report.html?id=${encodeURIComponent(report.id)}${hash}`) });
+  $('open-report').addEventListener('click', () => openReport());
+  $('find-subdomains').addEventListener('click', () => openReport('#subdomains'));
+  $('export-json').addEventListener('click', () => download(reportFilename(report, 'json'), toJSON(report, { subdomains: savedSubdomains }), 'application/json'));
+  $('export-md').addEventListener('click', () => download(reportFilename(report, 'md'), toMarkdown(report, { subdomains: savedSubdomains }), 'text/markdown'));
   $('copy').addEventListener('click', async (e) => {
-    await navigator.clipboard.writeText(toMarkdown(report));
+    await navigator.clipboard.writeText(toMarkdown(report, { subdomains: savedSubdomains }));
     flash(e.currentTarget, 'Copied');
   });
   load('getResult');
+}
+
+// Fill one tile of the quick-facts strip.
+function setQuick(id, value, label, tone = '') {
+  const el = $(id);
+  el.querySelector('.q-val').textContent = value;
+  el.querySelector('.q-label').textContent = label;
+  el.dataset.tone = tone;
+}
+
+// Subdomains: if auto lookup is on (the default), start it now. The service worker keeps
+// going and saves the result even if the popup closes; a fresh saved result is reused.
+async function loadSubdomains(hostname) {
+  const tile = $('find-subdomains');
+  tile.title = 'Open the subdomain list in the full report';
+  setQuick('find-subdomains', '…', 'Subdomains', 'busy');
+  try {
+    const settings = await sendMessage({ type: 'getSettings' });
+    if (settings.autoSubdomains === false) {
+      savedSubdomains = await sendMessage({ type: 'getSubdomains', hostname });
+    } else {
+      setQuick('find-subdomains', '…', 'Finding subdomains', 'busy');
+      const { cached, ...result } = await sendMessage({ type: 'findSubdomains', hostname });
+      savedSubdomains = result;
+    }
+    if (report?.hostname !== hostname) return;
+    if (savedSubdomains) setQuick('find-subdomains', String(savedSubdomains.names.length), savedSubdomains.names.length === 1 ? 'Subdomain' : 'Subdomains');
+    else setQuick('find-subdomains', 'Find', 'Subdomains');
+  } catch (err) {
+    if (report?.hostname !== hostname) return;
+    setQuick('find-subdomains', '–', 'Subdomains unavailable', 'muted');
+    tile.title = err.message;
+  }
+}
+
+function skeleton() {
+  return h(
+    'div',
+    { class: 'skeleton', 'aria-hidden': 'true' },
+    [0, 1, 2, 3].map((i) => h('div', { class: 'sk-layer', 'data-i': i, style: { '--i': String(i) } }, h('span', { class: 'sk-line wide' }), h('span', { class: 'sk-line' }), h('span', { class: 'sk-line short' }))),
+  );
 }
 
 async function load(type) {
   $('rescan').disabled = true;
   if (type === 'scan' || !report) {
     $('summary').textContent = type === 'scan' ? 'Scanning again…' : 'Reading this page…';
-    $('content').replaceChildren();
+    $('content').replaceChildren(skeleton());
   }
   try {
     report = await sendMessage({ type, tabId });
     $('hostname').textContent = report.hostname;
     $('actions').hidden = false;
+    $('quick').hidden = false;
+    loadSubdomains(report.hostname);
     render();
   } catch (err) {
     report = null;
     $('summary').textContent = 'Can’t scan this page';
     $('actions').hidden = true;
+    $('quick').hidden = true;
     $('filter-wrap').hidden = true;
     $('warnings').hidden = true;
     $('silhouette').replaceChildren();
@@ -70,6 +115,10 @@ function render() {
         })
       : '',
   );
+
+  const score = report.security?.score;
+  setQuick('q-security', score === null || score === undefined ? '–' : `${score}%`, 'Security headers', score === null || score === undefined ? 'muted' : score >= 80 ? 'good' : score >= 50 ? 'fair' : 'poor');
+  setQuick('q-load', formatMs(report.performance?.load), 'Fully loaded');
 
   const warnings = techs.filter((t) => t.warning);
   $('warnings').hidden = !warnings.length;
@@ -126,6 +175,7 @@ function techRow(t) {
       t.warning ? h('span', { class: 't-flag issue' }, 'Issue') : null,
       t.confidence < 100 ? h('span', { class: 't-flag likely', title: `${t.confidence}% confidence` }, 'Likely') : null,
       h('span', { class: 't-cat' }, categoryLabel(t.categories[0])),
+      h('span', { class: 't-chev', 'aria-hidden': 'true' }),
     ),
     h(
       'div',

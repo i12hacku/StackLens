@@ -12,6 +12,7 @@ A browser extension (Chrome / Edge, Manifest V3) that shows what a website is bu
 - **Toolbar badge** with the number of technologies found on each page.
 - **Full report page** with a performance snapshot (TTFB, load, requests, transfer size, protocol, compression), a security-headers checklist, third-party hosts, raw response headers, and scan history.
 - **Export** as JSON or Markdown, copy to clipboard, or print to PDF.
+- **Subdomain finder**: lists names under the site's registrable domain (`www.shop.example.co.uk` → `example.co.uk`) from six public, keyless sources at once: crt.sh, Cert Spotter, HackerTarget, Wayback Machine, URLScan and RapidDNS. Results are merged, and if some sources fail (rate limits, downtime) the others still count. The report shows each source's result or error. It runs automatically when you open the popup or report (this can be switched off), is cached for 24 hours, has a filter, copy and plain-text export, and is included in JSON/Markdown exports. It is passive: StackLens never resolves, probes or visits the names it finds.
 
 ## How detection works
 
@@ -42,7 +43,7 @@ npm run icons       # regenerate icons/*.png
 node scripts/dev-server.mjs   # UI preview with a mocked chrome API
 ```
 
-With the dev server running, open `http://localhost:5173/dev/popup-preview.html` or `http://localhost:5173/dev/report-preview.html` to work on the UI without reloading the extension. These previews run the real collector and detector against fake signals on the preview page.
+With the dev server running, open `http://localhost:5173/dev/popup-preview.html` or `http://localhost:5173/dev/report-preview.html` to work on the UI without reloading the extension. These previews run the real collector and detector against fake signals on the preview page. The mocked subdomain lookup runs every source’s real parser on fake answers. Add `?subdomains=partial`, `error`, `empty`, `many` or `manual` (auto lookup off) to the report preview URL to see the other states.
 
 ### Adding a technology
 
@@ -73,7 +74,7 @@ src/
   collector.js         injected into pages; gathers signals (must stay self-contained)
   detector.js          pure matching engine
   signatures.js        technology + category database
-  shared/              report formatting, security checks, DOM helpers, base styles
+  shared/              report formatting, security checks, DOM helpers, subdomain parsing, base styles
   popup/               toolbar popup
   report/              full report + history page
 dev/                   UI previews with a mocked chrome API
@@ -83,11 +84,14 @@ test/                  node:test suite
 
 ## Privacy
 
-Everything runs locally in your browser. StackLens sends no data anywhere. Scan history is kept in `chrome.storage.local` (the last 50 sites) and can be cleared from the report page. Cookie values are never read.
+Detection runs entirely in your browser and sends no data anywhere. Scan history is kept in `chrome.storage.local` (the last 50 sites) and can be cleared from the report page. Cookie values are never read.
+
+The one exception is the **subdomain finder**. When you open the StackLens popup or report on a site, it sends that site's registrable domain (for example `example.com`, never the full URL, path or cookies) to six public services: [crt.sh](https://crt.sh), [Cert Spotter](https://sslmate.com/certspotter/), [HackerTarget](https://hackertarget.com), the [Wayback Machine](https://web.archive.org), [URLScan](https://urlscan.io) and [RapidDNS](https://rapiddns.io). It does **not** run on pages you merely browse, only when you open StackLens, and at most once a day per domain unless you click *Check again*. The report page says this next to the results. Untick *Look up automatically when StackLens opens* to make it click-only. Results are stored in `chrome.storage.local` with the time of the lookup, and clearing history removes them too.
 
 ## Roadmap ideas
 
 - Firefox build (`background.scripts` manifest variant)
+- Optional API keys for subdomain sources with higher limits (URLScan, HackerTarget)
 - DNS-based detection (mail provider, nameservers) through a DNS-over-HTTPS lookup
 - Compare two sites side by side
 - Signature updates without publishing a new extension version
